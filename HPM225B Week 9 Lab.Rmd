@@ -1,0 +1,429 @@
+---
+title: "HPM225B Week 9 Lab"
+author: "Darren Lov"
+date: "2026-02-27"
+output:
+  html_document:
+    toc: true
+    toc_depth: 1
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(survey)
+library(srvyr)
+library(ggeffects)
+library(broom)
+library(viridis)
+library(patchwork)
+library(ggplot2)
+```
+
+# Survey Design (NHANES Example)
+
+```{r}
+df_225b <- data.table::fread('nhanes_data.csv')
+df_225b <- df_225b %>% filter(!is.na(WTMEC2YR))
+nhanes_design <- svydesign(
+  id = ~SDMVPSU,
+  strata = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  nest = TRUE,
+  data = df_225b
+)
+
+nhanes_srvyr <- as_survey(nhanes_design)
+```
+
+# Global Plot Theme (Reusable)
+
+```{r}
+theme_pub <- function() {
+  theme_minimal(base_size = 14) +
+    theme(
+      panel.grid.minor = element_blank(),
+      panel.grid.major.x = element_blank(),
+      legend.position = "bottom",
+      plot.title = element_text(face = "bold", size = 16),
+      plot.subtitle = element_text(size = 13),
+      axis.title = element_text(face = "bold"),
+      strip.text = element_text(face = "bold")
+    )
+}
+```
+
+# Describing the Population
+
+## Example: Food Insecurity by Race
+
+```{r descriptives}
+food_race <- nhanes_srvyr %>%
+  group_by(race, food_security_cat) %>%
+  summarise(p = survey_mean(vartype = "ci"))
+
+ggplot(food_race,
+       aes(x = race, y = p, fill = food_security_cat)) +
+  geom_col(position = "fill") +
+  scale_fill_viridis_d() +
+  labs(
+    y = "Proportion",
+    title = "Food Security Status by Race"
+  ) +
+  theme_pub()
+
+```
+
+**Best Practice:**  
+- Show distributions visually instead of Table 1  
+- Use proportions rather than counts for national representativeness  
+
+# Visualizing Relationships
+
+## Example: Sugar Intake and BMI
+
+```{r}
+ggplot(df_225b, aes(x = sugar_pct_kcal, y = BMXBMI)) +
+  geom_point(alpha = 0.2) +
+  geom_smooth(method = "loess", se = TRUE) +
+  labs(
+    x = "Sugar (% kcal)",
+    y = "BMI",
+    title = "Higher Sugar Intake Associated with Higher BMI"
+  ) +
+  theme_pub()
+```
+
+**Best Practice:**
+- Always inspect functional form
+- Let visualization inform model specification
+
+# Linear Regression: Communicating Continuous Effects
+
+```{r}
+model_lin <- svyglm(
+  BMXBMI ~ sugar_pct_kcal + RIDAGEYR + factor(RIAGENDR),
+  design = nhanes_design
+)
+
+library(modelsummary)
+
+modelsummary(
+  model_lin,
+  statistic = '[{conf.low}, {conf.high}]',
+  stars = TRUE,
+  title = "Linear Regression Results: BMI"
+)
+```
+
+```{r}
+pred_lin <- ggpredict(model_lin, terms = "sugar_pct_kcal [all]")
+
+ggplot(pred_lin,
+       aes(x = x, y = predicted)) +
+  geom_line(size = 1) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high),
+              alpha = 0.2) +
+  labs(
+    x = "Sugar (% kcal)",
+    y = "Predicted BMI",
+    title = "Predicted BMI Across Sugar Intake"
+  ) +
+  theme_pub()
+
+```
+
+**Best Practice:**
+- Plot predicted outcomes, not coefficients
+- Show uncertainty bands
+
+# Logistic Regression: Moving Beyond Odds Ratios
+
+
+```{r}
+model_logit <- svyglm(
+  diabetes ~ factor(plant_forward_tertile) +
+    RIDAGEYR + factor(RIAGENDR),
+  design = nhanes_design,
+  family = quasibinomial()
+)
+
+modelsummary(
+  model_logit,
+  exponentiate = TRUE,
+  statistic = "[{conf.low}, {conf.high}]",
+  stars = TRUE,
+  title = "Logistic Regression Results: Diabetes (Odds Ratios)"
+)
+```
+
+## A. Forest Plot (Acceptable Academic Format)
+
+```{r}
+
+tidy_mod <- broom::tidy(
+  model_logit,
+  exponentiate = TRUE,
+  conf.int = TRUE
+)
+
+forest_data <- tidy_mod %>%
+  filter(str_detect(term, "plant_forward_tertile"))
+
+ggplot(tidy_mod,
+       aes(x = estimate, y = term)) +
+  geom_point(size = 3) +
+  geom_errorbarh(aes(xmin = conf.low,
+                     xmax = conf.high),
+                 height = 0.2) +
+  geom_vline(xintercept = 1,
+             linetype = "dashed") +
+  labs(
+    x = "Adjusted Odds Ratio",
+    y = "",
+    title = "Adjusted Odds of Diabetes by Diet Tertile"
+  ) 
+```
+
+## B. Predicted Probabilities (Best Practice)
+
+
+```{r}
+pred_logit <- ggpredict(model_logit,
+                        terms = "plant_forward_tertile")
+
+ggplot(pred_logit,
+       aes(x = x, y = predicted)) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = conf.low,
+                    ymax = conf.high),
+                width = 0.15) +
+  labs(
+    x = "Plant-Forward Diet Tertile",
+    y = "Predicted Probability of Diabetes",
+    title = "Higher Plant-Forward Diet Associated with Lower Diabetes Risk"
+  ) +
+  theme_pub()
+```
+
+**Best Practice:**
+- Replace odds ratios with predicted probabilities
+- Translate log-odds into risk
+
+# Count Model (Poisson Example)
+
+```{r}
+model_pois <- svyglm(
+  cd_risk_score ~ sugar_pct_kcal + RIDAGEYR,
+  design = nhanes_design,
+  family = quasipoisson()
+)
+
+modelsummary(
+  model_pois,
+  exponentiate = TRUE,
+  statistic = "[{conf.low}, {conf.high}]",
+  stars = TRUE,
+  title = "Poisson Regression Results (IRRs)"
+)
+
+pred_pois <- ggpredict(model_pois,
+                       terms = "sugar_pct_kcal")
+
+ggplot(pred_pois,
+       aes(x = x, y = predicted)) +
+  geom_line(size = 1) +
+  geom_ribbon(aes(ymin = conf.low,
+                  ymax = conf.high),
+              alpha = 0.2) +
+  labs(
+    x = "Sugar (% kcal)",
+    y = "Predicted Number of Risk Factors",
+    title = "Sugar Intake and Cardiometabolic Risk"
+  ) +
+  theme_pub()
+
+```
+
+**Best Practice:**
+- Plot predicted counts, not IRRs alone
+
+
+# Interaction Visualization
+
+```{r}
+model_int <- svyglm(
+  diabetes ~ factor(plant_forward_tertile) * food_insecure +
+    RIDAGEYR,
+  design = nhanes_design,
+  family = quasibinomial()
+)
+
+pred_int <- ggpredict(model_int,
+                      terms = c("plant_forward_tertile",
+                                "food_insecure"))
+
+ggplot(pred_int,
+       aes(x = x, y = predicted, color = group)) +
+  geom_line(size = 1) +
+  geom_ribbon(aes(ymin = conf.low,
+                  ymax = conf.high,
+                  fill = group),
+              alpha = 0.15,
+              color = NA) +
+  scale_color_viridis_d() +
+  scale_fill_viridis_d() +
+  labs(
+    x = "Diet Tertile",
+    y = "Predicted Probability",
+    color = "Food Insecure",
+    fill = "Food Insecure",
+    title = "Diet and Diabetes by Food Insecurity"
+  ) +
+  theme_pub()
+
+```
+
+**Best Practice:**
+- Never interpret interaction terms from tables alone
+- Always visualize effect modification
+
+# Trend Visualization
+
+
+```{r}
+trend <- nhanes_srvyr %>%
+  group_by(cycle) %>%
+  summarise(prev = survey_mean(diabetes,
+                               vartype = "ci",na.rm = T))
+
+ggplot(trend,
+       aes(x = cycle, y = prev)) +
+  geom_line(size = 1) +
+  geom_point(size = 2) +
+  geom_ribbon(aes(ymin = prev_low,
+                  ymax = prev_upp),
+              alpha = 0.2) +
+  labs(
+    x = "NHANES Cycle",
+    y = "Diabetes Prevalence",
+    title = "Diabetes Prevalence Over Time"
+  ) +
+  theme_pub()
+
+diab_trend <- nhanes_srvyr %>%
+  group_by(cycle, race) %>%
+  summarise(prev = survey_mean(diabetes, vartype = "ci",na.rm=T))
+
+ggplot(diab_trend,
+       aes(x = cycle, y = prev, group = race)) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(~ race) +
+  labs(y = "Diabetes Prevalence",
+       title = "Diabetes Trends by Race") +
+  theme_minimal()
+
+```
+
+**Best Practice:**
+- Show confidence ribbons
+- Avoid dual axes
+- Use small multiples for subgroup trends
+
+# Hazard Ratio Vizualizations
+
+```{r}
+df_surv <- df_225b %>%
+  mutate(
+    diabetes_event = ifelse(DIQ010 == 1, 1, 0),
+    event_age = ifelse(diabetes_event == 1, DID040, RIDAGEYR),
+    followup_time = event_age
+  ) %>%
+  filter(!is.na(followup_time),
+         followup_time > 0)
+
+
+cox_model <- coxph(
+  Surv(followup_time, diabetes_event) ~
+    factor(plant_forward_tertile) +
+    RIAGENDR + race + pir_q,
+  data = df_surv
+)
+
+modelsummary(
+  cox_model,
+  exponentiate = TRUE,
+  statistic = "({std.error})",
+  stars = TRUE,
+  title = "Cox Model: Hazard Ratios for Diabetes"
+)
+```
+
+```{r}
+library(broom)
+
+tidy_cox <- tidy(cox_model,
+                 exponentiate = TRUE,
+                 conf.int = TRUE)
+
+forest_data <- tidy_cox %>%
+  filter(grepl("plant_forward_tertile", term))
+
+ggplot(forest_data,
+       aes(x = estimate, y = term)) +
+  geom_point(size = 3) +
+  geom_errorbarh(aes(xmin = conf.low,
+                     xmax = conf.high),
+                 height = 0.2) +
+  geom_vline(xintercept = 1,
+             linetype = "dashed") +
+  labs(
+    x = "Hazard Ratio",
+    y = "",
+    title = "Hazard of Diabetes Diagnosis by Diet Pattern"
+  ) +
+  theme_minimal(base_size = 14)
+```
+
+```{r}
+library(survminer)
+
+fit_km <- survfit(
+  Surv(followup_time, diabetes_event) ~
+    factor(plant_forward_tertile),
+  data = df_surv
+)
+
+ggsurvplot(
+  fit_km,
+  data = df_surv,
+  conf.int = TRUE,
+  risk.table = TRUE,
+  ggtheme = theme_minimal(),
+  palette = "Dark2"
+)
+
+ggadjustedcurves(
+  cox_model,
+  data = df_surv,
+  variable = "plant_forward_tertile"
+)
+```
+
+
+# Translating to Decision-Makers
+
+Instead of:
+
+> OR = 1.42
+
+Compute absolute difference:
+
+
+```{r}
+risk_diff <- pred_logit$predicted[3] -
+             pred_logit$predicted[1]
+
+risk_diff
+```
